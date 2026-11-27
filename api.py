@@ -475,15 +475,29 @@ async def require_guild_admin(user: dict, server_id: int) -> dict:
 
 
 async def require_module_access(user: dict, server_id: int, module: str) -> dict:
-    """Guild admin check + module-level role grant check."""
+    """Guild admin check + optional module-level role grant check.
+
+    Behavior: by default, any Discord Administrator (or the guild owner) has
+    full access to every module. The row-level guild_module_access table is
+    only consulted when ACCESS_CONTROL_STRICT=true is set in the environment.
+    This matches the current product state where the Server Settings access
+    control UI is being rebuilt, and a stray row in the table must not be
+    able to lock Administrators out of modules like Giveaway.
+
+    When strict mode is enabled later, module grants act as a whitelist on
+    top of the Administrator check — admins must hold at least one granted
+    role to use the module, unless no grants exist for that module."""
     perm = await require_guild_admin(user, server_id)
     # Owner bypasses module restrictions entirely.
     if perm.get('is_owner'):
         return perm
+    # Admin-only mode (default): every Discord Administrator reaches every module.
+    if os.getenv('ACCESS_CONTROL_STRICT', 'false').lower() != 'true':
+        return perm
     user_id = int(user.get('user_id') or user.get('id') or 0)
     member = perm.get('member')
     if not _check_module_grants(int(server_id), member, module):
-        print(f'[security] DENIED: user_id={user_id} module={module} guild={server_id} — role not granted')
+        print(f'[security] DENIED: user_id={user_id} module={module} guild={server_id} — role not granted (strict mode)')
         raise HTTPException(status_code=403,
             detail=f'You do not have access to the {module} module in this server.')
     return perm
@@ -1304,9 +1318,12 @@ async def get_server_config(server_id: int, user: dict = Depends(get_current_use
     """Return all config key/value pairs for this guild (defaults merged with overrides)."""
     perm = await require_guild_admin(user, server_id)
     result = db_get_all_config(server_id)
-    # Build the per-user accessible module list from the resolved member.
-    # Owner has access to everything; non-owner admin applies grant checks.
-    if perm.get('is_owner'):
+    # Build the per-user accessible module list. Owner and every Discord
+    # Administrator reach every module unless ACCESS_CONTROL_STRICT is set —
+    # same policy as require_module_access, so the sidebar matches the
+    # endpoints.
+    strict = os.getenv('ACCESS_CONTROL_STRICT', 'false').lower() == 'true'
+    if perm.get('is_owner') or not strict:
         accessible = list(MODULES)
     else:
         member = perm.get('member')
